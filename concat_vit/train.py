@@ -56,6 +56,7 @@ def main(argv=None):
     p.add_argument("--data-root", default="data")
     p.add_argument("--download", action="store_true")
     p.add_argument("--out", default="runs/concatvit")
+    p.add_argument("--init-from", help="Initialize from compatible checkpoint; automatically fuse add/concat blocks if requested")
     p.add_argument("--epochs", type=int, default=30)
     p.add_argument("--batch-size", type=int, default=128)
     p.add_argument("--lr", type=float, default=3e-4)
@@ -70,7 +71,7 @@ def main(argv=None):
     p.add_argument("--patch-size", type=int, default=4)
     p.add_argument("--mlp-ratio", type=float, default=2.0)
     p.add_argument("--dropout", type=float, default=0.0)
-    p.add_argument("--residual", choices=["concat", "add"], default="concat")
+    p.add_argument("--residual", choices=["fused", "concat", "add"], default="fused")
     p.add_argument("--position", choices=["concat_project", "concat", "add"], default="concat")
     p.add_argument("--pos-dim", type=int, default=16)
     p.add_argument("--norm", choices=["layernorm", "dyt", "harddyt"], default="layernorm")
@@ -92,6 +93,16 @@ def main(argv=None):
                   residual=a.residual, position=a.position, pos_dim=a.pos_dim, norm=a.norm,
                   alpha=a.alpha, merge_init=a.merge_init)
     model = ConcatViT(c).to(device)
+    if a.init_from:
+        source, source_ckpt = load_checkpoint(a.init_from, device)
+        if c.residual == "fused" and source.config.residual != "fused":
+            from .fusion import fuse_model
+            source = fuse_model(source)
+        # Initialization choices affect fresh weights only; dropout is allowed to change.
+        from dataclasses import replace
+        if replace(source.config, merge_init=c.merge_init, dropout=c.dropout) != c:
+            raise ValueError("--init-from requires matching model configuration (except merge_init, dropout, or conversion to fused)")
+        model.load_state_dict(source.state_dict())
     train, val, test = loaders(a.dataset, a.data_root, a.batch_size, a.seed, a.workers, a.download, device.type == "cuda")
     opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=a.weight_decay)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=a.epochs)

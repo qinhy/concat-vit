@@ -6,7 +6,7 @@ from concat_vit.train import main, load_checkpoint
 
 torch.set_num_threads(1)
 
-@pytest.mark.parametrize('residual', ['add','concat'])
+@pytest.mark.parametrize('residual', ['add','concat','fused'])
 @pytest.mark.parametrize('position', ['add','concat','concat_project'])
 @pytest.mark.parametrize('norm', ['layernorm','dyt','harddyt'])
 def test_forward_backward(residual, position, norm):
@@ -34,12 +34,14 @@ def test_full_default_dimensions():
     assert m.pos.shape == (1,50,16)
     for block in m.blocks:
         assert block.merge1.proj.weight.shape == (128,256)
-        assert block.merge2.proj.weight.shape == (128,256)
+        assert block.merge2.proj.weight.shape == (128,384)
+        assert block.attn.proj is None
+        assert len(block.ffn) == 3
     assert m(torch.randn(1,1,28,28)).shape == (1,10)
 
 
 def test_additive_equivalence_at_init():
-    c = ViTConfig(dim=32,depth=2,heads=4,position='add')
+    c = ViTConfig(dim=32,depth=2,heads=4,position='add',residual='concat')
     a = ConcatViT(replace(c,residual='add')).eval()
     b = ConcatViT(c).eval()
     missing, unexpected = b.load_state_dict(a.state_dict(),strict=False)
@@ -137,5 +139,5 @@ def test_direct_concat_preserves_content_and_position():
     assert embedded.shape == (2,50,128)
     torch.testing.assert_close(embedded[..., :112],content,rtol=0,atol=0)
     torch.testing.assert_close(embedded[...,112:],m.pos.expand(2,-1,-1),rtol=0,atol=0)
-    assert sum(isinstance(layer,torch.nn.Linear) for layer in m.modules()) == 26
-    assert sum(p.numel() for p in m.parameters()) == 797450
+    assert sum(isinstance(layer,torch.nn.Linear) for layer in m.modules()) == 18
+    assert sum(p.numel() for p in m.parameters()) == 665354

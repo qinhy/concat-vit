@@ -16,7 +16,7 @@ class ViTConfig:
     heads: int = 4
     mlp_ratio: float = 2.0
     dropout: float = 0.0
-    residual: str = "concat"
+    residual: str = "fused"
     position: str = "concat"
     pos_dim: int = 16
     norm: str = "layernorm"
@@ -29,8 +29,8 @@ class ViTConfig:
             raise ValueError("dimensions must be positive")
         if self.image_size % self.patch_size or self.dim % self.heads:
             raise ValueError("image_size must divide by patch_size; dim by heads")
-        if self.residual not in {"concat", "add"}:
-            raise ValueError("residual must be concat or add")
+        if self.residual not in {"fused", "concat", "add"}:
+            raise ValueError("residual must be fused, concat or add")
         if self.position not in {"concat_project", "concat", "add"}:
             raise ValueError("invalid position mode")
         if self.position == "concat" and self.pos_dim >= self.dim:
@@ -81,13 +81,36 @@ class ConcatMerge(nn.Module):
         return self.proj(torch.cat((x, branch), dim=-1))
 
 
+class FusedMerge(nn.Module):
+    """Fuse a full-width identity with a raw branch of arbitrary width."""
+    def __init__(self, dim, branch_dim, init="residual"):
+        super().__init__()
+        self.proj = nn.Linear(dim + branch_dim, dim)
+        if init not in {"residual", "identity", "random"}:
+            raise ValueError("invalid merge initialization")
+        if init != "random":
+            with torch.no_grad():
+                self.proj.weight[:, :dim].copy_(torch.eye(dim))
+                if init == "residual":
+                    # Same initialization distribution as a conventional output projection.
+                    bound = branch_dim ** -0.5
+                    self.proj.weight[:, dim:].uniform_(-bound, bound)
+                    self.proj.bias.uniform_(-bound, bound)
+                else:
+                    self.proj.weight[:, dim:].zero_()
+                    self.proj.bias.zero_()
+
+    def forward(self, x, branch):
+        return self.proj(torch.cat((x, branch), dim=-1))
+
+
 class Attention(nn.Module):
-    def __init__(self, c):
+    def __init__(self, c, output_projection=True):
         super().__init__()
         self.heads = c.heads
         self.head_dim = c.dim // c.heads
         self.qkv = nn.Linear(c.dim, 3 * c.dim)
-        self.proj = nn.Linear(c.dim, c.dim)
+        self.proj = nn.Linear(c.dim, c.dim) if output_projection else None
         self.dropout = c.dropout
         self.out_drop = nn.Dropout(c.dropout)
 
@@ -95,7 +118,8 @@ class Attention(nn.Module):
         b, n, d = x.shape
         q, k, v = self.qkv(x).reshape(b, n, 3, self.heads, self.head_dim).permute(2, 0, 3, 1, 4).unbind(0)
         y = F.scaled_dot_product_attention(q, k, v, dropout_p=self.dropout if self.training else 0.0)
-        return self.out_drop(self.proj(y.transpose(1, 2).reshape(b, n, d)))
+        y = y.transpose(1, 2).reshape(b, n, d)
+        return self.out_drop(self.proj(y) if self.proj is not None else y)
 
 
 class Block(nn.Module):
@@ -116,6 +140,22 @@ class Block(nn.Module):
         return self.merge2(x, f) if self.merge2 is not None else x + f
 
 
+class FusedBlock(nn.Module):
+    """Four projections: raw QKV, attention fusion, FFN expansion, FFN fusion."""
+    def __init__(self, c):
+        super().__init__()
+        self.norm1, self.norm2 = make_norm(c), make_norm(c)
+        self.attn = Attention(c, output_projection=False)
+        h = int(c.dim * c.mlp_ratio)
+        self.ffn = nn.Sequential(nn.Linear(c.dim, h), nn.GELU(), nn.Dropout(c.dropout))
+        self.merge1 = FusedMerge(c.dim, c.dim, c.merge_init)
+        self.merge2 = FusedMerge(c.dim, h, c.merge_init)
+
+    def forward(self, x):
+        x = self.merge1(x, self.attn(self.norm1(x)))
+        return self.merge2(x, self.ffn(self.norm2(x)))
+
+
 class ConcatViT(nn.Module):
     def __init__(self, config=None):
         super().__init__()
@@ -134,7 +174,7 @@ class ConcatViT(nn.Module):
                 self.pos_fusion.weight[:, :c.dim].copy_(torch.eye(c.dim))
                 self.pos_fusion.bias.zero_()
         self.drop = nn.Dropout(c.dropout)
-        self.blocks = nn.ModuleList(Block(c) for _ in range(c.depth))
+        self.blocks = nn.ModuleList((FusedBlock if c.residual == "fused" else Block)(c) for _ in range(c.depth))
         self.norm = make_norm(c)
         self.head = nn.Linear(c.dim, c.num_classes)
 
